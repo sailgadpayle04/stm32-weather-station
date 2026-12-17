@@ -1,14 +1,17 @@
 # STM32 Weather Station
 
-Bare-metal desk weather display for the **NUCLEO-F446RE**, a 3.5" 480x320 **ILI9488** parallel TFT shield and an **ESP-01** (ESP8266) for Wi-Fi. It fetches live weather from [Open-Meteo](https://open-meteo.com/) every 10 minutes and runs without a PC. There is no HAL and no API key.
+Bare-metal desk clock and weather display for the **NUCLEO-F446RE**, a 3.5" 480x320 **ILI9488** parallel TFT shield and an **ESP-01** (ESP8266) for Wi-Fi. It fetches the weather, forecast, air quality and time through [Open-Meteo](https://open-meteo.com/) every 10 minutes and runs without a PC. There is no HAL and no API key.
 
-![Night and day screens, read back from the panel](docs/screen.png)
+![Home screen at night and by day](docs/screen.png)
 
 *Both screens were read back from the display memory at half resolution.*
 
 ## Features
 
-- Temperature, conditions with a day/night icon, humidity, wind and time of the reading
+- Clock and date in the location's own time zone, set from the web server's reply; keeps running if Wi-Fi drops
+- Temperature, conditions with a day/night icon, humidity and wind
+- Forecast for the next 3 days
+- Air quality (US AQI), coloured by level
 - Any location, set from the PC and kept in flash
 - Reconnects by itself: if Wi-Fi is lost, the STM32 restarts the ESP-01 and retries about every 20 seconds
 - Shows what is wrong on screen (no Wi-Fi, no internet, ESP-01 not answering)
@@ -75,13 +78,13 @@ Automatic updates pause until the PC has been quiet for a minute.
 - The ESP-01 runs its stock AT firmware (tested with 1.7.4) at 115200 baud and only supports 2.4 GHz.
 - If `join` times out, check that the hotspot uses WPA2 and not WPA3.
 - The weather request uses plain HTTP, so it is not encrypted.
-- Rain, snow and storm icons have not been checked on the panel yet.
+- Between updates the clock runs from the STM32's internal oscillator (about 1% accurate), so it slowly drifts during a long Wi-Fi outage.
 
 ## Source layout
 
 | File | Purpose |
 |---|---|
-| `stm32/main.c` | Firmware: display driver, ESP-01 link, weather, PC commands |
+| `stm32/main.c` | Firmware: display driver, ESP-01 link, clock, weather, PC commands |
 | `stm32/f446re.ld` | Linker script; the last flash sector is kept for the saved location |
 | `stm32/font.ps1` | Generates the screen font |
 | `stm32/build.ps1` | Builds and flashes |

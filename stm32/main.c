@@ -1,9 +1,9 @@
-/* Weather station for the Nucleo-F446RE.
+/* Desk clock and weather station for the Nucleo-F446RE.
  *   PC       USART2  PA2/PA3 (ST-LINK virtual COM port)          115200 8N1
  *   ESP-01   USART3  PC10 (TX) -> ESP RX, PC11 (RX) <- ESP TX    115200 8N1
  *   Display  3.5" ILI9488 Uno shield, 8-bit parallel
  *
- * Fetches the weather every 10 minutes. Anything the PC sends goes straight to
+ * Fetches the weather and the time every 10 minutes. Anything the PC sends goes straight to
  * the ESP-01, and automatic fetching pauses until the PC has been quiet for a
  * minute. Lines starting with '!' are commands for this firmware:
  *   !place LAT LON NAME    !refresh
@@ -217,6 +217,45 @@ static int save_place(const place_t *p)
     return memcmp(SAVED, p, sizeof *p) == 0;
 }
 
+/* ---------- clock ---------- */
+
+/* Local time in seconds since 1970, set from the web server's Date header on every update. */
+static uint32_t clock_base, clock_base_ms;
+static uint32_t now(void) { return clock_base + (ms - clock_base_ms) / 1000; }
+
+typedef struct { int year, month, day; } date_t;
+
+static uint32_t days_from_date(int y, int m, int d)     /* days since 1970-01-01 */
+{
+    y -= m <= 2;                                        /* count years from March */
+    uint32_t doy = (uint32_t)(153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + (uint32_t)d - 1;
+    return (uint32_t)(365 * y + y / 4 - y / 100 + y / 400) + doy - 719468;
+}
+
+static date_t date_from_days(uint32_t days)
+{
+    date_t r = {1970, 1, 1};
+    while (days >= days_from_date(r.year + 1, 1, 1)) r.year++;
+    while (r.month < 12 && days >= days_from_date(r.year, r.month + 1, 1)) r.month++;
+    r.day = (int)(days - days_from_date(r.year, r.month, 1)) + 1;
+    return r;
+}
+
+static const char weekdays[] = "ThuFriSatSunMonTueWed";     /* 1970-01-01 was a Thursday */
+static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+static char *put_name(char *out, const char *names, uint32_t i)
+{
+    memcpy(out, names + 3 * i, 3);
+    return out + 3;
+}
+static char *put_2(char *out, uint32_t v)
+{
+    *out++ = (char)('0' + v / 10);
+    *out++ = (char)('0' + v % 10);
+    return out;
+}
+
 /* ---------- screen ---------- */
 
 #define RGB(r, g, b) (uint16_t)(((r) >> 3) << 11 | ((g) >> 2) << 5 | (b) >> 3)
@@ -229,16 +268,48 @@ static int save_place(const place_t *p)
 #define CLOUD RGB(200, 210, 225)
 #define WATER RGB(80, 170, 255)
 
-static void status(const char *s) { text(&font_small, 20, 288, 440, s, GREY, BG); }
+#define CARD_Y 198
+#define DAY_X(i) (20 + 98 * (i))    /* three forecast cards, 90 wide */
+#define AQI_X 314                   /* air quality card, 146 wide */
+
+static uint32_t shown_minute;       /* 0 = redraw the clock */
+
+static void status(const char *s) { text(&font_small, 20, 292, 440, s, GREY, BG); }
+
+static void draw_clock(void)
+{
+    if (!clock_base) return;
+    uint32_t minute = now() / 60, day = minute / 1440;
+    if (minute == shown_minute) return;
+
+    char s[16], *p = put_2(s, minute / 60 % 24);
+    *p++ = ':';
+    *put_2(p, minute % 60) = 0;
+    text(&font_big, 14, 30, 270, s, WHITE, BG);
+
+    if (!shown_minute || day != shown_minute / 1440) {
+        date_t d = date_from_days(day);
+        p = put_name(s, weekdays, day % 7);
+        *p++ = ' ';
+        p = put_2(p, (uint32_t)d.day);
+        *p++ = ' ';
+        *put_name(p, months, (uint32_t)d.month - 1) = 0;
+        int w = text_width(&font_small, s);
+        rect(300, 2, 160 - w, font_small.h, BG);
+        text(&font_small, 460 - w, 2, w, s, GREY, BG);
+    }
+    shown_minute = minute;
+}
 
 static void draw_frame(void)
 {
     rect(0, 0, LCD_W, LCD_H, BG);
-    text(&font_medium, 20, 2, 440, place.name, WHITE, BG);
-    rect(20, 206, 212, 72, CARD);
-    rect(248, 206, 212, 72, CARD);
-    text(&font_small, 32, 207, 188, "Humidity", GREY, CARD);
-    text(&font_small, 260, 207, 188, "Wind", GREY, CARD);
+    text(&font_small, 20, 2, 275, place.name, WHITE, BG);
+    text(&font_big, 14, 30, 270, "--:--", GREY, BG);
+    for (int i = 0; i < 3; i++) rect(DAY_X(i), CARD_Y, 90, 92, CARD);
+    rect(AQI_X, CARD_Y, 146, 92, CARD);
+    text(&font_small, AQI_X + 8, CARD_Y + 1, 128, "Air quality", GREY, CARD);
+    shown_minute = 0;
 }
 
 static const char *describe(int code)
@@ -256,25 +327,89 @@ static const char *describe(int code)
     return "Thunderstorm";
 }
 
-static void draw_icon(int code, int day)    /* in the box 330..460 x 52..152 */
+/* Icon in a box 130 x 100 scaled by s/8, with its corner at x, y. */
+static void draw_icon(int x, int y, int s, int code, int day, uint16_t bg)
 {
-    rect(330, 52, 131, 100, BG);
+#define S(v) ((v) * s / 8)
+    rect(x, y, S(130), S(100), bg);
     if (code <= 2) {
-        disc(code == 2 ? 420 : 396, 90, code == 2 ? 28 : 36, day ? SUN : MOON);
-        if (!day) disc(code == 2 ? 406 : 380, 78, code == 2 ? 24 : 32, BG);
-        if (code < 2) return;
+        int part = code == 2;
+        disc(x + S(part ? 90 : 66), y + S(38), S(part ? 28 : 36), day ? SUN : MOON);
+        if (!day) disc(x + S(part ? 76 : 50), y + S(part ? 28 : 26), S(part ? 24 : 32), bg);
+        if (!part) return;
     }
-    disc(366, 106, 18, CLOUD); disc(392, 92, 26, CLOUD); disc(418, 106, 18, CLOUD);
-    rect(366, 104, 53, 21, CLOUD);
+    disc(x + S(36), y + S(54), S(18), CLOUD);
+    disc(x + S(62), y + S(40), S(26), CLOUD);
+    disc(x + S(88), y + S(54), S(18), CLOUD);
+    rect(x + S(36), y + S(52), S(53), S(21), CLOUD);
     if (code >= 95) {
-        for (int i = 0; i < 24; i++) rect((i < 12 ? 398 : 404) - i / 2, 126 + i, 6, 1, SUN);
+        for (int i = 0; i < S(24); i++)
+            rect(x + S(i < S(12) ? 68 : 74) - i / 2, y + S(74) + i, S(6), 1, SUN);
     } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
-        for (int i = 0; i < 3; i++) disc(370 + 22 * i, 138, 4, WHITE);
+        for (int i = 0; i < 3; i++) disc(x + S(40 + 22 * i), y + S(88), S(7), WHITE);
     } else if (code >= 51) {
-        for (int i = 0; i < 3; i++) rect(370 + 22 * i, 130, 4, code <= 57 ? 8 : 18, WATER);
+        for (int i = 0; i < 3; i++) rect(x + S(40 + 22 * i), y + S(78), S(8), S(code <= 57 ? 8 : 18), WATER);
     } else if (code >= 45) {
-        for (int i = 0; i < 2; i++) rect(352, 132 + 9 * i, 80, 4, GREY);
+        for (int i = 0; i < 2; i++) rect(x + S(22), y + S(80 + 10 * i), S(80), S(5), GREY);
     }
+#undef S
+}
+
+/* ---------- reading the replies ---------- */
+
+static int to_int(const char *s)
+{
+    int neg = *s == '-', v = 0;
+    for (s += neg; *s >= '0' && *s <= '9'; s++) v = v * 10 + *s - '0';
+    return neg ? -v : v;
+}
+
+static int to_rounded(const char *s)    /* "18.6" -> 19, "-0.4" -> 0 */
+{
+    const char *dot = strchr(s, '.');
+    int v = to_int(s);
+    if (dot && dot[1] >= '5') v += *s == '-' ? -1 : 1;
+    return v;
+}
+
+static char *put_int(char *out, int v)
+{
+    if (v < 0) { *out++ = '-'; v = -v; }
+    if (v >= 100) *out++ = (char)('0' + v / 100 % 10);
+    if (v >= 10) *out++ = (char)('0' + v / 10 % 10);
+    *out++ = (char)('0' + v % 10);
+    return out;
+}
+
+/* Copies number `index` after key out of json; 0 if it is missing or null. */
+static int number(const char *json, const char *key, int index, char *out, uint32_t size)
+{
+    const char *p = strstr(json, key);
+    if (!p) return 0;
+    p += strlen(key);
+    for (; index; index--) {
+        p += strcspn(p, ",]");
+        if (*p++ != ',') return 0;
+    }
+    uint32_t n = strspn(p, "-.0123456789");
+    if (!n || n >= size) return 0;
+    memcpy(out, p, n);
+    out[n] = 0;
+    return 1;
+}
+
+/* Sets the clock from "Date: Thu, 17 Dec 2026 16:30:24 GMT". */
+static void set_clock(const char *http, int utc_offset)
+{
+    const char *p = strstr(http, "\nDate: ");
+    if (!p || strlen(p) < 36) return;
+    p += 12;                                            /* the day of the month */
+    uint32_t month = 0;
+    while (month < 12 && memcmp(p + 3, months + 3 * month, 3)) month++;
+    if (month == 12) return;
+    clock_base = days_from_date(to_int(p + 7), (int)month + 1, to_int(p)) * 86400
+               + (uint32_t)(to_int(p + 12) * 3600 + to_int(p + 15) * 60 + to_int(p + 18) + utc_offset);
+    clock_base_ms = ms;
 }
 
 /* ---------- weather ---------- */
@@ -290,7 +425,7 @@ static int wait_for(const char *a, const char *b, uint32_t timeout)
         for (int c; n < sizeof reply - 1 && (c = take(&esp_rx)) >= 0; )
             if (c) reply[n++] = (char)c;
         reply[n] = 0;
-        if (n == before) continue;
+        if (n == before) { draw_clock(); continue; }
         if (strstr(reply, a)) return 1;
         if (b && strstr(reply, b)) return 2;
     }
@@ -323,75 +458,128 @@ static void strip_ipd(char *s)
     *out = 0;
 }
 
-/* Copies one JSON number (or the HH:MM of a time) out of the "current" object. */
-static int field(const char *json, const char *key, char *out, uint32_t size)
+/* Leaves the HTTP reply in `reply`. Returns 0 on success, else what went wrong. */
+static const char *http_get(const char *host, const char *path, const char *query)
 {
-    const char *p = strstr(json, key);
-    if (!p) return 0;
-    p += strlen(key);
-    uint32_t n = 0;
-    while (*p && !strchr(",}\"", *p) && n < size - 1) out[n++] = *p++;
-    out[n] = 0;
-    return n > 0;
-}
+    char req[420], cmd[80];
 
-static int to_int(const char *s)
-{
-    int v = 0;
-    while (*s >= '0' && *s <= '9') v = v * 10 + *s++ - '0';
-    return v;
-}
+    strcpy(cmd, "AT+CIPSTART=\"TCP\",\"");
+    strcat(cmd, host);
+    strcat(cmd, "\",80");
+    if (!at(cmd, 15000)) return "No internet - retrying";
 
-static const char *fetch(void)      /* returns 0 on success, else what went wrong */
-{
-    char req[320], cmd[24], temp[12], hum[8], wind[12], code[8], day[4], time[20], line[40];
-
-    if (!at("AT", 1000) && !at("AT", 1000)) return "ESP-01 not answering - restarting it";
-    if (!at("AT+CIPSTATUS", 2000) || strstr(reply, "STATUS:5"))
-        return "No Wi-Fi - is the hotspot on?";
-
-    strcpy(req, "GET /v1/forecast?latitude=");
+    strcpy(req, "GET ");
+    strcat(req, path);
+    strcat(req, "?latitude=");
     strcat(req, place.lat);
     strcat(req, "&longitude=");
     strcat(req, place.lon);
+    strcat(req, query);
     /* HTTP/1.0 so the server closes the socket and never uses chunked encoding. */
-    strcat(req, "&timezone=auto&current=temperature_2m,relative_humidity_2m,wind_speed_10m,"
-                "weather_code,is_day HTTP/1.0\r\nHost: api.open-meteo.com\r\n\r\n");
-    if (!at("AT+CIPSTART=\"TCP\",\"api.open-meteo.com\",80", 15000)) return "No internet - retrying";
+    strcat(req, " HTTP/1.0\r\nHost: ");
+    strcat(req, host);
+    strcat(req, "\r\n\r\n");
 
     uint32_t len = strlen(req);
-    strcpy(cmd, "AT+CIPSEND=000\r\n");
-    cmd[11] += len / 100; cmd[12] += len / 10 % 10; cmd[13] += len % 10;
+    strcpy(cmd, "AT+CIPSEND=");
+    strcpy(put_int(cmd + 11, (int)len), "\r\n");
     reply[0] = 0;
     send_str(ESP_UART, cmd);
     if (wait_for(">", "ERROR", 5000) != 1) return "No internet - retrying";
     reply[0] = 0;
     send(ESP_UART, req, len);
     if (wait_for("CLOSED\r\n", 0, 15000) != 1) return "Weather server timed out - retrying";
-
     strip_ipd(reply);
-    const char *json = strstr(reply, "\"current\":{");
-    if (!strstr(reply, " 200 OK") || !json
-        || !field(json, "\"time\":\"", time, sizeof time) || strlen(time) < 16
-        || !field(json, "\"temperature_2m\":", temp, sizeof temp)
-        || !field(json, "\"relative_humidity_2m\":", hum, sizeof hum)
-        || !field(json, "\"wind_speed_10m\":", wind, sizeof wind)
-        || !field(json, "\"weather_code\":", code, sizeof code)
-        || !field(json, "\"is_day\":", day, sizeof day))
-        return "Bad reply from weather server - retrying";
+    return strstr(reply, " 200 OK") ? 0 : "Weather server error - retrying";
+}
 
-    int w = text_width(&font_big, temp);
-    text(&font_big, 20, 46, w, temp, WHITE, BG);
-    text(&font_medium, 20 + w, 66, 300 - w, "\177C", GREY, BG);
-    rect(20 + w, 46, 300 - w, 20, BG);
-    rect(20 + w, 66 + font_medium.h, 300 - w, font_big.h - 20 - font_medium.h, BG);
-    draw_icon(to_int(code), day[0] == '1');
-    text(&font_medium, 250, 162, 210, describe(to_int(code)), WHITE, BG);
-    strcpy(line, hum);  strcat(line, " %");
-    text(&font_medium, 32, 234, 188, line, WHITE, CARD);
-    strcpy(line, wind); strcat(line, " km/h");
-    text(&font_medium, 260, 234, 188, line, WHITE, CARD);
-    strcpy(line, "Weather at "); strcat(line, time + 11);
+static const char *show_weather(void)
+{
+    char temp[12], hum[8], wind[12], code[8], day[4], offset[8];
+    char hi[3][12], lo[3][12], codes[3][8], line[80], *p;
+    const char *current = strstr(reply, "\"current\":{"), *daily = strstr(reply, "\"daily\":{");
+
+    int ok = current && daily
+        && number(reply, "\"utc_offset_seconds\":", 0, offset, sizeof offset)
+        && number(current, "\"temperature_2m\":", 0, temp, sizeof temp)
+        && number(current, "\"relative_humidity_2m\":", 0, hum, sizeof hum)
+        && number(current, "\"wind_speed_10m\":", 0, wind, sizeof wind)
+        && number(current, "\"weather_code\":", 0, code, sizeof code)
+        && number(current, "\"is_day\":", 0, day, sizeof day);
+    for (int i = 0; ok && i < 3; i++)           /* entry 0 is today */
+        ok = number(daily, "\"weather_code\":[", i + 1, codes[i], sizeof codes[i])
+          && number(daily, "\"temperature_2m_max\":[", i + 1, hi[i], sizeof hi[i])
+          && number(daily, "\"temperature_2m_min\":[", i + 1, lo[i], sizeof lo[i]);
+    if (!ok) return "Bad reply from weather server - retrying";
+
+    set_clock(reply, to_int(offset));
+    draw_clock();
+
+    int w = text_width(&font_large, temp);
+    text(&font_large, 300, 100, w, temp, WHITE, BG);
+    text(&font_medium, 300 + w, 106, 160 - w, "\177C", GREY, BG);
+    draw_icon(330, 28, 6, to_int(code), day[0] == '1', BG);
+
+    strcpy(line, describe(to_int(code)));
+    strcat(line, "   Humidity "); strcat(line, hum);
+    strcat(line, "%   Wind "); strcat(line, wind); strcat(line, " km/h");
+    text(&font_small, 20, 168, 440, line, GREY, BG);
+
+    for (int i = 0; i < 3; i++) {
+        int x = DAY_X(i);
+        *put_name(line, weekdays, (now() / 86400 + 1 + (uint32_t)i) % 7) = 0;
+        text(&font_small, x + 8, CARD_Y + 1, 80, line, GREY, CARD);
+        draw_icon(x + 20, CARD_Y + 28, 3, to_int(codes[i]), 1, CARD);
+        p = put_int(line, to_rounded(hi[i]));
+        *p++ = '/';
+        p = put_int(p, to_rounded(lo[i]));
+        strcpy(p, "\177");
+        text(&font_small, x + 8, CARD_Y + 64, 82, line, WHITE, CARD);
+    }
+    return 0;
+}
+
+static void show_air_quality(int known)
+{
+    static const struct { int max; const char *name; uint16_t colour; } levels[] = {    /* US AQI */
+        {50, "Good", RGB(80, 210, 110)}, {100, "Moderate", RGB(250, 215, 70)},
+        {150, "Poor for some", RGB(255, 155, 50)}, {200, "Unhealthy", RGB(255, 90, 80)},
+        {300, "Very poor", RGB(200, 130, 255)}, {999, "Hazardous", RGB(230, 70, 110)},
+    };
+    char value[8], *key = strstr(reply, "\"current\":{");
+    if (!known || !key || !number(key, "\"us_aqi\":", 0, value, sizeof value)) {
+        text(&font_medium, AQI_X + 8, CARD_Y + 28, 128, "--", GREY, CARD);
+        text(&font_small, AQI_X + 8, CARD_Y + 64, 138, "Not available", GREY, CARD);
+        return;
+    }
+    int i = 0;
+    while (i < 5 && to_int(value) > levels[i].max) i++;
+    text(&font_medium, AQI_X + 8, CARD_Y + 28, 128, value, levels[i].colour, CARD);
+    text(&font_small, AQI_X + 8, CARD_Y + 64, 138, levels[i].name, GREY, CARD);
+}
+
+static const char *fetch(void)      /* returns 0 on success, else what went wrong */
+{
+    if (!at("AT", 1000) && !at("AT", 1000)) return "ESP-01 not answering - restarting it";
+    if (!at("AT+CIPSTATUS", 2000) || strstr(reply, "STATUS:5"))
+        return "No Wi-Fi - is the hotspot on?";
+
+    const char *problem = http_get("api.open-meteo.com", "/v1/forecast",
+        "&timezone=auto&forecast_days=4"
+        "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code,is_day"
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min");
+    if (!problem) problem = show_weather();
+    if (problem) return problem;
+
+    /* The weather is still worth showing if only the air quality service fails. */
+    int known = !http_get("air-quality-api.open-meteo.com", "/v1/air-quality", "&current=us_aqi");
+    show_air_quality(known);
+    if (!known) at("AT+CIPCLOSE", 1000);
+
+    char line[16] = "Updated ";
+    char *p = put_2(line + 8, now() / 3600 % 24);
+    *p++ = ':';
+    *put_2(p, now() / 60 % 60) = 0;
     status(line);
     return 0;
 }
@@ -423,7 +611,6 @@ static int command(char *s)         /* returns 1 if it was understood */
     if (!save_place(&p)) return 0;
     place = p;
     draw_frame();
-    rect(20, 46, 440, 160, BG);
     return 1;
 }
 
@@ -436,6 +623,16 @@ static uint8_t lcd_read(void)
     for (int i = 0; i < 8; i++) v |= (IDR(lcd_data[i].port) >> lcd_data[i].pin & 1) << i;
     pin_set(lcd_rd, 1);
     return v;
+}
+static int dates_ok(void)    /* every day from 1970 to 2105 converts there and back */
+{
+    for (uint32_t d = 0; d < 49000; d++) {
+        date_t t = date_from_days(d);
+        if (days_from_date(t.year, t.month, t.day) != d || t.day < 1 || t.day > 31) return 0;
+    }
+    date_t leap = date_from_days(19782);                /* 2024-02-29, a Thursday */
+    return leap.year == 2024 && leap.month == 2 && leap.day == 29 && 19782 % 7 == 0
+        && to_rounded("18.6") == 19 && to_rounded("-0.4") == 0 && to_rounded("-3.5") == -4;
 }
 static void screenshot(void)
 {
@@ -478,6 +675,7 @@ int main(void)
     char line[64];
 
     for (;;) {
+        draw_clock();
         for (int c; (c = take(&pc_rx)) >= 0; ) {
             if (line_start && c == '!') { in_command = 1; n = 0; line_start = 0; continue; }
             line_start = c == '\n';
@@ -495,6 +693,18 @@ int main(void)
                 line[n] = 0;
 #ifdef SCREENSHOT
                 if (!strcmp(line, "shot")) { screenshot(); continue; }
+                if (!strcmp(line, "icons")) {
+                    static const uint8_t codes[] = {45, 51, 61, 71, 95, 2};
+                    rect(0, 0, LCD_W, LCD_H, BG);
+                    for (int i = 0; i < 6; i++) {
+                        draw_icon(10 + 155 * (i % 3), 5 + 160 * (i / 3), 8, codes[i], 1, BG);
+                        draw_icon(10 + 155 * (i % 3), 110 + 160 * (i / 3), 3, codes[i], 0, CARD);
+                    }
+                    screenshot();
+                    draw_frame();
+                    continue;
+                }
+                if (!strcmp(line, "dates")) { send_str(PC_UART, dates_ok() ? "\r\nOK\r\n" : "\r\nERROR\r\n"); continue; }
 #endif
                 if (command(line)) {
                     send_str(PC_UART, "\r\nOK\r\n");
