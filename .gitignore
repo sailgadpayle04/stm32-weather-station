@@ -1,0 +1,12 @@
+# Build output
+*.elf
+*.bin
+
+# Generated from an installed Windows font by stm32/font.ps1
+stm32/font.h
+
+# Flash dumps
+backup/
+
+# Python
+__pycache__/
