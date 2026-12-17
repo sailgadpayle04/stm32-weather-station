@@ -1,0 +1,553 @@
+/* Weather station for the Nucleo-F446RE.
+ *   PC       USART2  PA2/PA3 (ST-LINK virtual COM port)          115200 8N1
+ *   ESP-01   USART3  PC10 (TX) -> ESP RX, PC11 (RX) <- ESP TX    115200 8N1
+ *   Display  3.5" ILI9488 Uno shield, 8-bit parallel
+ *
+ * Fetches the weather every 10 minutes. Anything the PC sends goes straight to
+ * the ESP-01, and automatic fetching pauses until the PC has been quiet for a
+ * minute. Lines starting with '!' are commands for this firmware:
+ *   !place LAT LON NAME    !refresh
+ */
+#include <stdint.h>
+#include <string.h>
+
+#define REG(a) (*(volatile uint32_t *)(a))
+
+typedef struct { uint8_t w; uint32_t offset; } glyph_t;
+typedef struct { uint8_t h; const uint8_t *data; glyph_t glyph[96]; } font_t;
+#include "font.h"
+
+#define GPIOA 0x40020000u
+#define GPIOB 0x40020400u
+#define GPIOC 0x40020800u
+#define MODER(p) REG((p) + 0x00)
+#define OSPEEDR(p) REG((p) + 0x08)
+#define PUPDR(p) REG((p) + 0x0C)
+#define IDR(p) REG((p) + 0x10)
+#define BSRR(p) REG((p) + 0x18)
+#define AFR(p, hi) REG((p) + 0x20 + 4 * (hi))
+
+#define PC_UART 0x40004400u  /* USART2 */
+#define ESP_UART 0x40004800u /* USART3 */
+#define SR(u) REG((u) + 0x00)
+#define DR(u) REG((u) + 0x04)
+
+/* ---------- time and serial ports ---------- */
+
+typedef struct { volatile uint8_t data[2048]; volatile uint32_t in, out; } fifo_t;
+static fifo_t pc_rx, esp_rx;
+static volatile uint32_t ms;
+
+static void SysTick_Handler(void) { ms++; }
+static void receive(uint32_t u, fifo_t *f)
+{
+    if (SR(u) & ((1u << 5) | (1u << 3))) {          /* data or overrun */
+        f->data[f->in % sizeof f->data] = (uint8_t)DR(u);
+        f->in++;
+    }
+}
+static void USART2_Handler(void) { receive(PC_UART, &pc_rx); }
+static void USART3_Handler(void) { receive(ESP_UART, &esp_rx); }
+
+static int take(fifo_t *f)
+{
+    if (f->in == f->out) return -1;
+    int c = f->data[f->out % sizeof f->data];
+    f->out++;
+    return c;
+}
+
+static void send(uint32_t u, const char *s, uint32_t n)
+{
+    while (n--) {
+        while (!(SR(u) & (1u << 7))) {}
+        DR(u) = (uint8_t)*s++;
+    }
+}
+static void send_str(uint32_t u, const char *s) { send(u, s, strlen(s)); }
+
+static void delay_ms(uint32_t n) { uint32_t t = ms; while (ms - t <= n) {} }
+
+static void uart_pin(uint32_t port, uint32_t pin)
+{
+    AFR(port, pin / 8) |= 7u << (4 * (pin % 8));    /* AF7 */
+    PUPDR(port) |= 1u << (2 * pin);
+    MODER(port) |= 2u << (2 * pin);
+}
+static void uart_init(uint32_t u)
+{
+    REG(u + 0x08) = 139;                                         /* 16 MHz / 115200 */
+    REG(u + 0x0C) = (1u << 13) | (1u << 5) | (1u << 3) | (1u << 2); /* on, RX irq, TX, RX */
+}
+
+/* ---------- display ---------- */
+
+typedef struct { uint32_t port; uint8_t pin; } pin_t;
+/* D0..D7 are the Uno pins D8 D9 D2 D3 D4 D5 D6 D7. */
+static const pin_t lcd_data[8] = {{GPIOA, 9}, {GPIOC, 7}, {GPIOA, 10}, {GPIOB, 3},
+                                  {GPIOB, 5}, {GPIOB, 4}, {GPIOB, 10}, {GPIOA, 8}};
+static const pin_t lcd_rd = {GPIOA, 0}, lcd_wr = {GPIOA, 1}, lcd_rs = {GPIOA, 4},
+                   lcd_cs = {GPIOB, 0}, lcd_rst = {GPIOC, 1};
+
+#define LCD_W 480
+#define LCD_H 320
+#define LCD_ROTATION 0x28   /* use 0xE8 if the picture is upside down */
+
+static uint32_t mask_a[256], mask_b[256], mask_c[256];  /* BSRR words for each data byte */
+
+static void pin_set(pin_t p, int v) { BSRR(p.port) = 1u << (p.pin + (v ? 0 : 16)); }
+static void pin_out(pin_t p)
+{
+    OSPEEDR(p.port) |= 2u << (2 * p.pin);
+    MODER(p.port) = (MODER(p.port) & ~(3u << (2 * p.pin))) | (1u << (2 * p.pin));
+}
+
+static inline void lcd_byte(uint8_t b)
+{
+    BSRR(GPIOA) = 1u << (1 + 16);       /* WR low */
+    BSRR(GPIOA) = mask_a[b];
+    BSRR(GPIOB) = mask_b[b];
+    BSRR(GPIOC) = mask_c[b];
+    __asm__("nop");
+    BSRR(GPIOA) = 1u << 1;              /* WR high: display latches the byte */
+}
+static void lcd_cmd(uint8_t c) { pin_set(lcd_rs, 0); lcd_byte(c); pin_set(lcd_rs, 1); }
+static inline void lcd_pixel(uint16_t c) { lcd_byte((uint8_t)(c >> 8)); lcd_byte((uint8_t)c); }
+
+static void lcd_window(int x, int y, int w, int h)
+{
+    int x2 = x + w - 1, y2 = y + h - 1;
+    lcd_cmd(0x2A); lcd_byte(x >> 8); lcd_byte(x); lcd_byte(x2 >> 8); lcd_byte(x2);
+    lcd_cmd(0x2B); lcd_byte(y >> 8); lcd_byte(y); lcd_byte(y2 >> 8); lcd_byte(y2);
+    lcd_cmd(0x2C);
+}
+
+static void rect(int x, int y, int w, int h, uint16_t c)
+{
+    if (w <= 0 || h <= 0) return;
+    lcd_window(x, y, w, h);
+    for (int n = w * h; n; n--) lcd_pixel(c);
+}
+
+static void disc(int cx, int cy, int r, uint16_t c)
+{
+    for (int y = -r, x; y <= r; y++) {
+        for (x = r; x * x + y * y > r * r; x--) {}
+        rect(cx - x, cy + y, 2 * x + 1, 1, c);
+    }
+}
+
+static int text_width(const font_t *f, const char *s)
+{
+    int w = 0;
+    while (*s) w += f->glyph[*s++ - 32].w;
+    return w;
+}
+
+/* Draws s in a box w wide, clearing the rest of the box, so old text never shows. */
+static void text(const font_t *f, int x, int y, int w, const char *s, uint16_t fg, uint16_t bg)
+{
+    uint16_t shade[16];
+    for (int i = 0; i < 16; i++) {
+        int r = ((fg >> 11) * i + (bg >> 11) * (15 - i)) / 15;
+        int g = (((fg >> 5) & 63) * i + ((bg >> 5) & 63) * (15 - i)) / 15;
+        int b = ((fg & 31) * i + (bg & 31) * (15 - i)) / 15;
+        shade[i] = (uint16_t)((r << 11) | (g << 5) | b);
+    }
+    for (; *s; s++) {
+        const glyph_t *g = &f->glyph[*s - 32];
+        if (g->w > w) break;
+        if (!g->w) continue;
+        lcd_window(x, y, g->w, f->h);
+        const uint8_t *p = f->data + g->offset;
+        for (int i = 0, n = g->w * f->h; i < n; i++)
+            lcd_pixel(shade[i & 1 ? p[i / 2] & 15 : p[i / 2] >> 4]);
+        x += g->w;
+        w -= g->w;
+    }
+    rect(x, y, w, f->h, bg);
+}
+
+static void lcd_init(void)
+{
+    static const uint8_t setup[] = {    /* command, argument count, arguments */
+        0xC0, 2, 0x17, 0x15,  0xC1, 1, 0x41,  0xC5, 3, 0x00, 0x12, 0x80,    /* power, contrast */
+        0x36, 1, LCD_ROTATION,  0x3A, 1, 0x55,                              /* 16-bit colour */
+        0xB1, 1, 0xA0,  0xB4, 1, 0x02,  0xB6, 3, 0x02, 0x02, 0x3B,
+    };
+    for (int b = 0; b < 256; b++)
+        for (int i = 0; i < 8; i++) {
+            uint32_t *m = lcd_data[i].port == GPIOA ? mask_a : lcd_data[i].port == GPIOB ? mask_b : mask_c;
+            m[b] |= 1u << (lcd_data[i].pin + (b >> i & 1 ? 0 : 16));
+        }
+    const pin_t control[] = {lcd_rd, lcd_wr, lcd_rs, lcd_cs, lcd_rst};
+    for (int i = 0; i < 5; i++) { pin_set(control[i], 1); pin_out(control[i]); }
+    for (int i = 0; i < 8; i++) pin_out(lcd_data[i]);
+
+    pin_set(lcd_rst, 0); delay_ms(20);
+    pin_set(lcd_rst, 1); delay_ms(150);
+    pin_set(lcd_cs, 0);                 /* the display is alone on this bus */
+    for (uint32_t i = 0; i < sizeof setup; ) {
+        lcd_cmd(setup[i++]);
+        for (int n = setup[i++]; n; n--) lcd_byte(setup[i++]);
+    }
+    lcd_cmd(0x11); delay_ms(130);       /* leave sleep */
+}
+
+/* ---------- saved location (last flash sector, untouched when reflashing) ---------- */
+
+typedef struct { uint32_t magic; char lat[12], lon[12], name[28]; } place_t;
+#define SAVED ((const place_t *)0x08060000)
+#define MAGIC 0x57454131u
+static place_t place = {MAGIC, "28.6100", "77.2100", "New Delhi"};
+
+static int save_place(const place_t *p)
+{
+    volatile uint32_t *const cr = &REG(0x40023C10), *const sr = &REG(0x40023C0C);
+    REG(0x40023C04) = 0x45670123; REG(0x40023C04) = 0xCDEF89AB;         /* unlock */
+    *cr = (2u << 8) | (7u << 3) | (1u << 1);                            /* erase sector 7 */
+    *cr |= 1u << 16;
+    while (*sr & (1u << 16)) {}
+    *cr = (2u << 8) | 1u;                                               /* program words */
+    for (uint32_t i = 0; i < sizeof *p / 4; i++) {
+        REG((uint32_t)SAVED + 4 * i) = ((const uint32_t *)p)[i];
+        while (*sr & (1u << 16)) {}
+    }
+    *cr = 1u << 31;                                                     /* lock */
+    return memcmp(SAVED, p, sizeof *p) == 0;
+}
+
+/* ---------- screen ---------- */
+
+#define RGB(r, g, b) (uint16_t)(((r) >> 3) << 11 | ((g) >> 2) << 5 | (b) >> 3)
+#define BG RGB(12, 20, 38)
+#define CARD RGB(28, 42, 70)
+#define WHITE RGB(255, 255, 255)
+#define GREY RGB(160, 176, 200)
+#define SUN RGB(255, 196, 40)
+#define MOON RGB(245, 235, 180)
+#define CLOUD RGB(200, 210, 225)
+#define WATER RGB(80, 170, 255)
+
+static void status(const char *s) { text(&font_small, 20, 288, 440, s, GREY, BG); }
+
+static void draw_frame(void)
+{
+    rect(0, 0, LCD_W, LCD_H, BG);
+    text(&font_medium, 20, 2, 440, place.name, WHITE, BG);
+    rect(20, 206, 212, 72, CARD);
+    rect(248, 206, 212, 72, CARD);
+    text(&font_small, 32, 207, 188, "Humidity", GREY, CARD);
+    text(&font_small, 260, 207, 188, "Wind", GREY, CARD);
+}
+
+static const char *describe(int code)
+{
+    if (code == 0) return "Clear";
+    if (code == 1) return "Mainly clear";
+    if (code == 2) return "Partly cloudy";
+    if (code == 3) return "Overcast";
+    if (code <= 48) return "Fog";
+    if (code <= 57) return "Drizzle";
+    if (code <= 67) return "Rain";
+    if (code <= 77) return "Snow";
+    if (code <= 82) return "Showers";
+    if (code <= 86) return "Snow showers";
+    return "Thunderstorm";
+}
+
+static void draw_icon(int code, int day)    /* in the box 330..460 x 52..152 */
+{
+    rect(330, 52, 131, 100, BG);
+    if (code <= 2) {
+        disc(code == 2 ? 420 : 396, 90, code == 2 ? 28 : 36, day ? SUN : MOON);
+        if (!day) disc(code == 2 ? 406 : 380, 78, code == 2 ? 24 : 32, BG);
+        if (code < 2) return;
+    }
+    disc(366, 106, 18, CLOUD); disc(392, 92, 26, CLOUD); disc(418, 106, 18, CLOUD);
+    rect(366, 104, 53, 21, CLOUD);
+    if (code >= 95) {
+        for (int i = 0; i < 24; i++) rect((i < 12 ? 398 : 404) - i / 2, 126 + i, 6, 1, SUN);
+    } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+        for (int i = 0; i < 3; i++) disc(370 + 22 * i, 138, 4, WHITE);
+    } else if (code >= 51) {
+        for (int i = 0; i < 3; i++) rect(370 + 22 * i, 130, 4, code <= 57 ? 8 : 18, WATER);
+    } else if (code >= 45) {
+        for (int i = 0; i < 2; i++) rect(352, 132 + 9 * i, 80, 4, GREY);
+    }
+}
+
+/* ---------- weather ---------- */
+
+static char reply[4096];
+
+/* Collects ESP output until one of two endings. Returns 1, 2, or 0 on timeout. */
+static int wait_for(const char *a, const char *b, uint32_t timeout)
+{
+    uint32_t start = ms, n = strlen(reply);
+    while (ms - start < timeout) {
+        uint32_t before = n;
+        for (int c; n < sizeof reply - 1 && (c = take(&esp_rx)) >= 0; )
+            if (c) reply[n++] = (char)c;
+        reply[n] = 0;
+        if (n == before) continue;
+        if (strstr(reply, a)) return 1;
+        if (b && strstr(reply, b)) return 2;
+    }
+    return 0;
+}
+
+static int at(const char *cmd, uint32_t timeout)
+{
+    while (take(&esp_rx) >= 0) {}
+    reply[0] = 0;
+    send_str(ESP_UART, cmd);
+    send_str(ESP_UART, "\r\n");
+    return wait_for("\r\nOK\r\n", "\r\nERROR\r\n", timeout) == 1;
+}
+
+/* Removes the "+IPD,<len>:" headers the ESP puts in front of each chunk. */
+static void strip_ipd(char *s)
+{
+    char *out = s, *end = s + strlen(s), *p = s;
+    while ((p = strstr(p, "+IPD,"))) {
+        uint32_t len = 0;
+        for (p += 5; *p >= '0' && *p <= '9'; p++) len = len * 10 + (uint32_t)(*p - '0');
+        if (*p != ':') break;
+        p++;
+        if (len > (uint32_t)(end - p)) break;
+        memmove(out, p, len);
+        out += len;
+        p += len;
+    }
+    *out = 0;
+}
+
+/* Copies one JSON number (or the HH:MM of a time) out of the "current" object. */
+static int field(const char *json, const char *key, char *out, uint32_t size)
+{
+    const char *p = strstr(json, key);
+    if (!p) return 0;
+    p += strlen(key);
+    uint32_t n = 0;
+    while (*p && !strchr(",}\"", *p) && n < size - 1) out[n++] = *p++;
+    out[n] = 0;
+    return n > 0;
+}
+
+static int to_int(const char *s)
+{
+    int v = 0;
+    while (*s >= '0' && *s <= '9') v = v * 10 + *s++ - '0';
+    return v;
+}
+
+static const char *fetch(void)      /* returns 0 on success, else what went wrong */
+{
+    char req[320], cmd[24], temp[12], hum[8], wind[12], code[8], day[4], time[20], line[40];
+
+    if (!at("AT", 1000) && !at("AT", 1000)) return "ESP-01 not answering - restarting it";
+    if (!at("AT+CIPSTATUS", 2000) || strstr(reply, "STATUS:5"))
+        return "No Wi-Fi - is the hotspot on?";
+
+    strcpy(req, "GET /v1/forecast?latitude=");
+    strcat(req, place.lat);
+    strcat(req, "&longitude=");
+    strcat(req, place.lon);
+    /* HTTP/1.0 so the server closes the socket and never uses chunked encoding. */
+    strcat(req, "&timezone=auto&current=temperature_2m,relative_humidity_2m,wind_speed_10m,"
+                "weather_code,is_day HTTP/1.0\r\nHost: api.open-meteo.com\r\n\r\n");
+    if (!at("AT+CIPSTART=\"TCP\",\"api.open-meteo.com\",80", 15000)) return "No internet - retrying";
+
+    uint32_t len = strlen(req);
+    strcpy(cmd, "AT+CIPSEND=000\r\n");
+    cmd[11] += len / 100; cmd[12] += len / 10 % 10; cmd[13] += len % 10;
+    reply[0] = 0;
+    send_str(ESP_UART, cmd);
+    if (wait_for(">", "ERROR", 5000) != 1) return "No internet - retrying";
+    reply[0] = 0;
+    send(ESP_UART, req, len);
+    if (wait_for("CLOSED\r\n", 0, 15000) != 1) return "Weather server timed out - retrying";
+
+    strip_ipd(reply);
+    const char *json = strstr(reply, "\"current\":{");
+    if (!strstr(reply, " 200 OK") || !json
+        || !field(json, "\"time\":\"", time, sizeof time) || strlen(time) < 16
+        || !field(json, "\"temperature_2m\":", temp, sizeof temp)
+        || !field(json, "\"relative_humidity_2m\":", hum, sizeof hum)
+        || !field(json, "\"wind_speed_10m\":", wind, sizeof wind)
+        || !field(json, "\"weather_code\":", code, sizeof code)
+        || !field(json, "\"is_day\":", day, sizeof day))
+        return "Bad reply from weather server - retrying";
+
+    int w = text_width(&font_big, temp);
+    text(&font_big, 20, 46, w, temp, WHITE, BG);
+    text(&font_medium, 20 + w, 66, 300 - w, "\177C", GREY, BG);
+    rect(20 + w, 46, 300 - w, 20, BG);
+    rect(20 + w, 66 + font_medium.h, 300 - w, font_big.h - 20 - font_medium.h, BG);
+    draw_icon(to_int(code), day[0] == '1');
+    text(&font_medium, 250, 162, 210, describe(to_int(code)), WHITE, BG);
+    strcpy(line, hum);  strcat(line, " %");
+    text(&font_medium, 32, 234, 188, line, WHITE, CARD);
+    strcpy(line, wind); strcat(line, " km/h");
+    text(&font_medium, 260, 234, 188, line, WHITE, CARD);
+    strcpy(line, "Weather at "); strcat(line, time + 11);
+    status(line);
+    return 0;
+}
+
+/* ---------- commands from the PC ---------- */
+
+static int is_number(const char *s)
+{
+    return *s && strlen(s) < sizeof place.lat && strspn(s, "0123456789.-") == strlen(s);
+}
+
+static int command(char *s)         /* returns 1 if it was understood */
+{
+    if (!strcmp(s, "refresh")) return 1;
+    if (strncmp(s, "place ", 6)) return 0;
+    char *lat = s + 6, *lon = strchr(lat, ' ');
+    if (!lon) return 0;
+    *lon++ = 0;
+    char *name = strchr(lon, ' ');
+    if (!name) return 0;
+    *name++ = 0;
+    if (!is_number(lat) || !is_number(lon) || !*name || strlen(name) >= sizeof place.name) return 0;
+    for (const char *p = name; *p; p++) if (*p < 32 || *p > 126) return 0;
+
+    place_t p;
+    memset(&p, 0, sizeof p);
+    p.magic = MAGIC;
+    strcpy(p.lat, lat); strcpy(p.lon, lon); strcpy(p.name, name);
+    if (!save_place(&p)) return 0;
+    place = p;
+    draw_frame();
+    rect(20, 46, 440, 160, BG);
+    return 1;
+}
+
+#ifdef SCREENSHOT   /* test build only: send every second pixel of the panel to the PC */
+static uint8_t lcd_read(void)
+{
+    uint8_t v = 0;
+    pin_set(lcd_rd, 0);
+    for (volatile int i = 0; i < 3; i++) {}
+    for (int i = 0; i < 8; i++) v |= (IDR(lcd_data[i].port) >> lcd_data[i].pin & 1) << i;
+    pin_set(lcd_rd, 1);
+    return v;
+}
+static void screenshot(void)
+{
+    for (int y = 0; y < LCD_H; y += 2) {
+        lcd_window(0, y, LCD_W, 1);
+        lcd_cmd(0x2E);
+        for (int i = 0; i < 8; i++) MODER(lcd_data[i].port) &= ~(3u << (2 * lcd_data[i].pin));
+        lcd_read();
+        for (int x = 0; x < LCD_W; x++) {
+            char px[3];
+            for (int i = 0; i < 3; i++) px[i] = (char)lcd_read();
+            if (!(x & 1)) send(PC_UART, px, 3);
+        }
+        for (int i = 0; i < 8; i++) pin_out(lcd_data[i]);
+    }
+}
+#endif
+
+int main(void)
+{
+    REG(0x40023830) |= 7;                           /* GPIOA, B, C clocks */
+    REG(0x40023840) |= (1u << 17) | (1u << 18);     /* USART2, USART3 clocks */
+    (void)REG(0x40023840);
+    uart_pin(GPIOA, 2); uart_pin(GPIOA, 3);
+    uart_pin(GPIOC, 10); uart_pin(GPIOC, 11);
+    uart_init(PC_UART); uart_init(ESP_UART);
+    REG(0xE000E014) = 16000 - 1;                    /* SysTick: 1 ms */
+    REG(0xE000E010) = 7;
+    REG(0xE000E104) = (1u << 6) | (1u << 7);        /* USART2, USART3 interrupts */
+
+    if (SAVED->magic == MAGIC) place = *SAVED;
+    lcd_init();
+    draw_frame();
+    status("Connecting...");
+    lcd_cmd(0x29);                                  /* display on */
+
+    uint32_t wait_start = ms, wait = 6000, pc_last = 0;
+    int pc_active = 0, line_start = 1, in_command = 0;
+    uint32_t n = 0;
+    char line[64];
+
+    for (;;) {
+        for (int c; (c = take(&pc_rx)) >= 0; ) {
+            if (line_start && c == '!') { in_command = 1; n = 0; line_start = 0; continue; }
+            line_start = c == '\n';
+            if (!in_command) {
+                if (!pc_active) {
+                    pc_active = 1;
+                    while (take(&esp_rx) >= 0) {}
+                    status("Controlled from PC");
+                }
+                pc_last = ms;
+                char b = (char)c;
+                send(ESP_UART, &b, 1);
+            } else if (c == '\n') {
+                in_command = 0;
+                line[n] = 0;
+#ifdef SCREENSHOT
+                if (!strcmp(line, "shot")) { screenshot(); continue; }
+#endif
+                if (command(line)) {
+                    send_str(PC_UART, "\r\nOK\r\n");
+                    pc_active = 0;
+                    status("Updating...");
+                    wait = 0;
+                } else {
+                    send_str(PC_UART, "\r\nERROR\r\n");
+                }
+            } else if (c != '\r' && n < sizeof line - 1) {
+                line[n++] = (char)c;
+            }
+        }
+        if (pc_active) {
+            for (int c; (c = take(&esp_rx)) >= 0; ) { char b = (char)c; send(PC_UART, &b, 1); }
+            if (ms - pc_last < 60000) continue;
+            pc_active = 0;
+            wait = 0;
+        }
+        if (ms - wait_start < wait) continue;
+
+        const char *problem = fetch();
+        if (!problem) {
+            wait = 10 * 60000;
+        } else {
+            status(problem);
+            /* The ESP only looks for its saved hotspot for a short time after starting. */
+            if (problem[0] == 'E' || !strncmp(problem, "No Wi-Fi", 8)) at("AT+RST", 1000);
+            else at("AT+CIPCLOSE", 1000);
+            wait = 20000;
+        }
+        wait_start = ms;
+    }
+}
+
+/* ---------- startup ---------- */
+
+extern uint32_t _sdata, _edata, _sidata, _sbss, _ebss, _estack;
+
+void Reset_Handler(void)
+{
+    const uint32_t *from = &_sidata;
+    for (volatile uint32_t *p = &_sdata; p < &_edata; ) *p++ = *from++;
+    for (volatile uint32_t *p = &_sbss; p < &_ebss; ) *p++ = 0;
+    main();
+}
+
+static void fault(void) { for (;;) {} }
+
+__attribute__((section(".vectors"), used))
+static const void *const vectors[16 + 97] = {
+    [0] = &_estack, [1] = (void *)Reset_Handler,
+    [2] = (void *)fault, [3] = (void *)fault, [4] = (void *)fault, [5] = (void *)fault, [6] = (void *)fault,
+    [15] = (void *)SysTick_Handler,
+    [16 + 38] = (void *)USART2_Handler, [16 + 39] = (void *)USART3_Handler,
+};
